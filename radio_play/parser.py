@@ -18,8 +18,16 @@ Domain rules enforced on top of well-formedness:
 * the root element must be ``<play>``;
 * every child of ``<play>`` must be a ``<line>`` carrying a non-empty
   ``role`` attribute;
-* ``<line>`` may contain only character data (no nested elements);
+* ``<line>`` may contain only character data plus empty ``<mark
+  name="..."/>`` elements (sound-effect cue points);
+* a ``<mark>`` must have a non-empty ``name`` and may not contain text or
+  nested elements;
 * non-whitespace text directly under ``<play>`` is rejected.
+
+Sound-effect marks are reported to the sink as ``(name, character_offset)``
+pairs, where the offset is a position in the *decoded* line text (the text
+returned by ``/api/claim``).  Marks contribute no characters themselves, so
+the line text is exactly the dialogue.
 
 Completed ``<line>`` elements are handed to the sink exactly once, in
 document order, with XML entities already decoded.  The parser keeps no
@@ -75,8 +83,19 @@ class LineSink(Protocol):
         Returns the original 1-based sequence number assigned to this line.
         """
 
-    def on_line_closed(self, seq: int, role: str, text: str) -> None:
-        """Called once when a ``</line>`` end tag is fully parsed."""
+    def on_line_closed(
+        self,
+        seq: int,
+        role: str,
+        text: str,
+        marks: list[tuple[str, int]],
+    ) -> None:
+        """Called once when a ``</line>`` end tag is fully parsed.
+
+        ``marks`` lists ``(name, character_offset)`` pairs in document order;
+        ``character_offset`` indexes into the decoded ``text`` (a mark placed
+        after the last character has offset ``len(text)``).
+        """
 
 
 @dataclass
@@ -84,6 +103,12 @@ class _ActiveLine:
     seq: int
     role: str
     parts: list[str]
+    marks: list[tuple[str, int]]
+    length: int = 0  # decoded characters accumulated so far
+
+    def append(self, data: str) -> None:
+        self.parts.append(data)
+        self.length += len(data)
 
 
 class PlayStreamParser:
@@ -106,6 +131,7 @@ class PlayStreamParser:
         self._play_ended = False
         self._depth = 0  # element nesting depth inside the document
         self._active: _ActiveLine | None = None
+        self._mark: tuple[str, int] | None = None  # open <mark> start pending close
         self._error: PlayParseError | None = None
 
     # -- public API ---------------------------------------------------------
@@ -223,13 +249,26 @@ class PlayStreamParser:
                     code="SCRIPT_GRAMMAR_ERROR",
                 )
             seq = self._sink.on_line_start(role)
-            self._active = _ActiveLine(seq=seq, role=role, parts=[])
+            self._active = _ActiveLine(seq=seq, role=role, parts=[], marks=[])
+            return
+
+        if self._active is not None and self._mark is None and name == "mark":
+            raw_name = attrs.get("name")
+            if raw_name is None or not raw_name.strip():
+                raise PlayParseError(
+                    f"第 {self._active.seq} 句内的 <mark> 缺少非空 name 属性",
+                    code="SCRIPT_GRAMMAR_ERROR",
+                )
+            self._mark = (raw_name.strip(), self._active.length)
             return
 
         # depth >= 3: nested markup inside a line (or inside anything else).
         if self._active is not None:
+            where = "内不允许嵌套元素"
+            if self._mark is not None:
+                where = "的 <mark> 内不允许嵌套元素"
             raise PlayParseError(
-                f"第 {self._active.seq} 句（role={self._active.role}）内不允许嵌套元素 <{name}>",
+                f"第 {self._active.seq} 句（role={self._active.role}）{where} <{name}>",
                 code="SCRIPT_GRAMMAR_ERROR",
             )
         raise PlayParseError(
@@ -238,7 +277,19 @@ class PlayStreamParser:
 
     def _on_char(self, data: str) -> None:
         if self._active is not None:
-            self._active.parts.append(data)
+            if self._mark is not None:
+                # A cue marker is an empty element; whitespace between its
+                # tags (pretty-printing) is tolerated but contributes no text,
+                # and any real content is a grammar error.
+                if data.strip():
+                    name, _ = self._mark
+                    raise PlayParseError(
+                        f"第 {self._active.seq} 句内的 <mark name={name!r}> 不能包含文本",
+                        code="SCRIPT_GRAMMAR_ERROR",
+                    )
+                return
+            if data:
+                self._active.append(data)
             return
 
         # Text outside a <line>.  Whitespace (indentation/newlines) is fine.
@@ -250,15 +301,27 @@ class PlayStreamParser:
             )
 
     def _on_end(self, name: str) -> None:
+        if name == "mark":
+            if self._mark is None or self._active is None:
+                raise PlayParseError("遇到多余的 </mark>", code="SCRIPT_GRAMMAR_ERROR")
+            mark = self._mark
+            self._mark = None
+            self._active.marks.append(mark)
+            self._depth -= 1
+            return
+
         if name == "line":
             if self._active is None:
                 raise PlayParseError("遇到多余的 </line>", code="SCRIPT_GRAMMAR_ERROR")
+            if self._mark is not None:
+                raise PlayParseError("第 <line> 内的 <mark> 未闭合（截断）",
+                                     code="XML_TRUNCATED")
             active = self._active
             self._active = None
             text = "".join(active.parts)
             # Entity decoding and UTF-8 decoding have already happened in
             # expat; normalise nothing else — the decoded台词 is exact.
-            self._sink.on_line_closed(active.seq, active.role, text)
+            self._sink.on_line_closed(active.seq, active.role, text, active.marks)
             self._depth -= 1
             return
 

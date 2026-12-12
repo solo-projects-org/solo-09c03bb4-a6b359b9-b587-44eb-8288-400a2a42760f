@@ -14,7 +14,12 @@ It walks the whole product story over HTTP:
   * director designation / rejection of impossible assignment / lock after
     a role has delivered a line;
   * earliest-claimable ordering with decoded entities/Chinese text;
-  * isolated session creation and the no-solution rejection rule.
+  * isolated session creation and the no-solution rejection rule;
+  * sound-effect timing: ``<mark>`` positions survive claim as pure text,
+    byte-at-a-time JSON-Lines word marks align a 关门 cue to its word, whole
+    play time appears only after the line and its predecessors finish,
+    re-recording keeps the old value until a successful finish then replaces
+    it, and a bad stream is rejected without disturbing the good timing.
 
 Exit code 0 means every check passed.
 """
@@ -233,6 +238,94 @@ def run_feasibility_session(cli):
           str(res)[:200])
 
 
+def run_timing_scenario(cli):
+    print("\n== 音效对时：<mark> 标记、JSON Lines 回传、逐字节切分、重录替换 ==")
+    _, created = cli.post("/api/sessions", {
+        "voices": ["v1", "v2"],
+        "roles": ["A"],
+    }, expect=201)
+    sid = created["session"]["session_id"]
+    base = f"/api/sessions/{sid}"
+    # "他推开门，屋里安静。" with a 关门 mark between 开 and 门.
+    text = "他推开门，屋里安静。"
+    script = ('<play><line role="A">他推开<mark name="关门"/>门，屋里安静。'
+              '</line></play>')
+    for b in script.encode("utf-8"):
+        status, _ = cli._request("POST", base + "/feed", raw=bytes([b]))
+        if status != 200:
+            raise RuntimeError(f"byte feed failed {status}")
+    cli.post(base + "/finish")
+    cli.post(base + "/assign", {"role": "A", "voice": "v1"})
+    _, res = cli.get(base + "/claim")
+    line = res["line"]
+    check("claim 文本不含音效标记", line is not None and line["text"] == text,
+          str(res)[:200])
+
+    # Word marks over the decoded text, then a duration receipt.
+    b = text.encode("utf-8")
+    # words: 他推开 (0..9) at 0; 门， (9..15) at 300; 屋里安静。 (15..24) at 500
+    words = []
+    for start, end, t in [(0, 9, 0), (9, 15, 300), (15, 24, 500)]:
+        words.append({"type": "word", "time": t, "start": start, "end": end,
+                      "value": b[start:end].decode("utf-8")})
+    recs = words + [{"type": "duration", "duration": 1000}]
+    payload = "".join(json.dumps(r, ensure_ascii=False) + "\n"
+                      for r in recs).encode("utf-8")
+
+    # Send one byte per request in resumable mode, final flag on the last.
+    ok = True
+    for i, byte in enumerate(payload):
+        last = i == len(payload) - 1
+        path = f"{base}/timing?stream_id=anim&first_seq=1" + \
+               ("&final=1" if last else "")
+        status, _ = cli._request("POST", path, raw=bytes([byte]))
+        if status != (200 if last else 202):
+            ok = False
+    check("逐字节回传时序成功（202... / 200 收尾）", ok)
+
+    _, t = cli.get(base + "/timing/lines/1")
+    timing = t["timing"]
+    marks = timing.get("marks") or []
+    check("关门标记对齐到所在词的句内时间",
+          marks == [{"name": "关门", "offset": 3, "time": 300}],
+          str(timing)[:300])
+    check("本句收尾后给出全剧时间",
+          timing.get("play_start") == 0 and timing.get("play_end") == 1000,
+          str(timing)[:300])
+
+    # Re-record with a shorter duration; during the stream the old value must
+    # remain visible, and only a successful finish replaces it.
+    upload = cli._request("POST",
+                          f"{base}/timing?stream_id=redo&first_seq=1",
+                          raw=b'{"type":"word","time":0,"start":0,"end":9,'
+                              b'"value":"' + b[:9] + b'"}\n')
+    _, mid = cli.get(base + "/timing/lines/1")
+    check("重录中途仍查到旧版句长",
+          mid["timing"]["duration_ms"] == 1000, str(mid)[:200])
+    status, _ = cli._request(
+        "POST", f"{base}/timing?stream_id=redo&first_seq=1&final=1",
+        raw=(b'{"type":"word","time":0,"start":9,"end":15,"value":"'
+             + b[9:15] + b'"}\n'
+             b'{"type":"word","time":50,"start":15,"end":24,"value":"'
+             + b[15:24] + b'"}\n'
+             b'{"type":"duration","duration":600}\n'))
+    check("重录收尾成功", status == 200, str(status))
+    _, after = cli.get(base + "/timing/lines/1")
+    check("重录成功后整句替换并调整全剧时间",
+          after["timing"]["duration_ms"] == 600
+          and after["timing"]["play_end"] == 600, str(after)[:300])
+
+    # A bad stream must be rejected and leave the good timing intact.
+    status, err = cli._request(
+        "POST", f"{base}/timing?stream_id=bad&first_seq=1&final=1",
+        raw=b'{"type":"word","time":0,"start":0,"end":9,"value":"WRONG"}\n')
+
+    check("错误回传被拒并报错", status == 400, str(err)[:200])
+    _, final = cli.get(base + "/timing/lines/1")
+    check("错误回传不改变既有对时", final["timing"]["duration_ms"] == 600,
+          str(final)[:200])
+
+
 def wait_for_health(base, timeout=30):
     deadline = time.time() + timeout
     while time.time() < deadline:
@@ -255,6 +348,7 @@ def main(argv):
     run_main_scenario(cli)
     run_bytewise_equivalence(cli)
     run_feasibility_session(cli)
+    run_timing_scenario(cli)
     print(f"\n==== {CHECKS - len(FAILURES)}/{CHECKS} checks passed ====")
     if FAILURES:
         for name, detail in FAILURES:

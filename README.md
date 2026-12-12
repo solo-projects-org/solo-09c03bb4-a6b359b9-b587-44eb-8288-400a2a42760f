@@ -24,7 +24,16 @@
 | 并发改配与领取等效串行、每句只发一次 | 每个会话一把条件锁，所有状态迁移在锁内完成；领取用 `UPDATE ... WHERE delivered=0` 条件更新 + rowcount 校验 |
 | 逐字节/拆开标签实体与整块一致 | 增量解析等价性由 28 个单测 + 57 项黑盒自检覆盖（逐字节、每一切点、随机切分对比 `ElementTree` 整块结果） |
 | XML 出错或收尾截断即报错停收；已闭合台词仍可领取 | 解析错误置会话 `error` 状态，后续喂入返回 409；已闭合行落库，claim 不受影响 |
-| 块长/句长固定时内存不随积压句数增长 | 闭合台词写入 SQLite 磁盘队列（页缓存限 2 MiB），解析器只保留当前句；10 万句压测 RSS 稳定在 ~25 MiB（2 万→10 万句增长 0.1 MiB） |
+| `<line>` 内可插多个 `<mark name="关门"/>`，claim 的 text 仍是解码后台词 | `parser.py` 把空 `<mark>` 读成 `(name, 字符偏移)`，不进入文本；`/api/claim` 的 `text` 完全不变 |
+| 合成端按已领 seq 分块回传 Polly word 标记（UTF-8 JSON Lines），收尾报句长 | `POST /api/timing`：`timing.JsonLinesDecoder` 增量解析，`duration` 记录报毫秒句长 |
+| 词按原文排列，`[start,end)` 须与 value 的 UTF-8 字节相符 | 每个词区间按台词字节解码校验 `value`，并校验非降序/不重叠 |
+| 首录每收齐一行即可按 seq 查音效名与句内时间 | 收到某句 `duration` 立即写入 `timing_current`，`GET /api/timing/lines/<seq>` 可查 |
+| 标在词内取该词 time，否则取下一词，无则取句长 | `store.align_marks`：字符偏移→字节，命中 `[start,end)` 取本词，否则取后继词，末词之后取句长 |
+| 按 seq 无缝拼接，本句及此前各句都收尾后才给全剧时间 | 全剧时间按句长前缀求和；前缀不完整（有更早句未收尾）时返回 null |
+| 重录期间仍查旧版，收尾成功才整句替换，同步调整后句时间 | 重录写 `timing_pending`，成功 `finish` 后一次性并入；后句全剧时间读取时重算 |
+| 逐字节或任意切分与整块结果一致 | JSON Lines 按 `\n` 切分（不可能切断多字节字符），尾行跨请求续接；多组切分对比整块 |
+| 输入有误或断尾报错，剧本保留已闭合句，回传只撤销本次结果 | 校验失败的流落 `timing_undo`/`timing_pending` 撤销记录；已闭合台词与既有对时不变 |
+| 固定块长和单句大小，内存不随句数增长 | 词标记即时落库，运行时仅保留当前句的词与解码尾行；对时/撤销均为定长 SQLite 行 |
 | Docker Compose 启动 | 根目录 `Dockerfile` + `docker-compose.yml`，健康检查内置 |
 
 ---
@@ -214,7 +223,102 @@ POST /api/claim                 # body 可选 {"wait": 0}
 `UPDATE lines SET delivered=1 ... WHERE seq=? AND delivered=0`，
 rowcount 必须为 1；随后把该角色音色固化为锁。并发领取不会重复发送。
 
-### 3.5 观察与维护
+### 3.5 音效对时（Sound-effect timing）
+
+拟音师要在台词某处插入关门声等音效。剧本里用空的 `<mark/>` 标出位置：
+
+```xml
+<play>
+  <line role="甲">他推开门，<mark name="关门"/>屋里一片安静。</line>
+</play>
+```
+
+- `<line>` 内可插入**任意多个** `<mark name="音效名"/>`；`name` 非空，`<mark>`
+  不能含文本或嵌套元素。
+- 标记**不产生任何字符**：`/api/claim` 的 `text` 仍是解码后的纯台词
+  （`他推开门，屋里一片安静。`），标记只在内部连同其字符偏移一起落库。
+
+合成端按已领的 `seq` 分块回传 Amazon Polly 的 word 标记（UTF-8 JSON Lines），
+每句最后一条记录报句长（毫秒）：
+
+```jsonl
+{"type": "word", "time": 120, "start": 0, "end": 6, "value": "他推"}
+{"type": "word", "time": 340, "start": 6, "end": 9, "value": "开门"}
+{"type": "duration", "duration": 1530}
+```
+
+- 词按原文顺序回传；`[start,end)` 是**原文 `text` 的 UTF-8 字节区间**，
+  必须与 `value` 完全相符（`value` 即该区间的字节解码结果）。
+- `duration`（别名 `duration_ms`）以毫秒报句长，结束当前句。可选 `seq`
+  字段若出现，必须等于当前正在接收的句号。
+- 也接受省略 `type` 的记录（有 `value` 即 word，有 `duration` 即 duration）。
+
+**回传方式（两种，任意字节切分结果一致）：**
+
+```
+# 一次性：整个 body 就是这条接收流，读完即收尾提交
+POST /api/timing?first_seq=1
+Content-Type: application/x-ndjson
+<JSON Lines 全文>
+
+# 可续传：同一 stream_id 的 body 追加到同一条流；最后一段带 final=1
+POST /api/timing?stream_id=job1&first_seq=1            -> 202 {"receiving": true, ...}
+POST /api/timing?stream_id=job1&first_seq=1&final=1     -> 200 收尾摘要
+```
+
+可续传模式允许把同一段字节拆成任意多块、甚至逐字节发送，结果与整块完全一致
+（未完成的尾行会跨请求续接）。`POST /api/timing/abort?stream_id=job1`
+可显式放弃一条进行中的流。
+
+**一致性与替换语义：**
+
+- **首录**：每收齐一行（其 `duration` 到达）即可按 `seq` 查询对齐结果。
+- **重录**：流进行期间，查询仍返回旧版；整条流**收尾成功**后，本流覆盖的各句
+  才整句替换，且后句全剧时间随之同步调整（全剧时间在读取时按句长前缀重算）。
+- **错误/断尾**：非法 JSON、字节区间与 `value` 不符、越界或未对齐 UTF-8
+  字符边界、词序错乱、句长缺失（断尾）等一律报错；本次回传写入的结果全部
+  撤销，**此前已成功的结果不受影响**。
+
+**按 `seq` 查对时：**
+
+```
+GET /api/timing/lines/<seq>
+```
+
+```json
+{
+  "ok": true,
+  "timing": {
+    "seq": 1,
+    "aligned": true,
+    "duration_ms": 1530,
+    "marks": [{"name": "关门", "offset": 4, "time": 340}],
+    "timing_start": 0, "timing_end": 1530,
+    "play_start": 0, "play_end": 1530
+  }
+}
+```
+
+- `marks[].time` 是**句内时间（毫秒）**：标记落在某个词内取该词的 `time`；
+  否则取**下一个**词的 `time`；若其后已无词，取本句**句长**。
+  `offset` 是标记在解码台词中的字符下标。
+- `play_start` / `play_end` 是**全剧时间**：仅当本句及此前各句都已收尾时给出，
+  否则为 `null`（`timing_start`/`timing_end` 同理）。
+- 尚未对时的句返回 `aligned: false`、`marks: []`。
+
+```
+GET /api/timing        # 摘要：已对齐句数 timing_lines、全剧时长 play_duration_ms、play_complete
+```
+
+错误码（HTTP 400，除注明外）：`TIMING_BAD_JSON`、`TIMING_BAD_UTF8`、
+`TIMING_BAD_RECORD`、`TIMING_BAD_RANGE`（区间越界/未对齐字符边界）、
+`TIMING_RANGE_MISMATCH`（区间与 `value` 不符）、`TIMING_OUT_OF_ORDER`、
+`TIMING_BAD_SEQ`、`TIMING_UNKNOWN_SEQ`、`TIMING_TRUNCATED`（断尾）、
+`TIMING_EMPTY`、`TIMING_BAD_FORMAT`、`TIMING_INVALID`；
+`TIMING_NO_LINES`(409)、`TIMING_BUSY`(409 已有另一路流进行中)。
+错误响应里 `rolled_back` 表示本次是否改动过旧结果（正常为 `false`）。
+
+### 3.6 观察与维护
 
 ```
 GET  /api/lines?status=all|pending|delivered&after_seq=0&limit=100
@@ -280,10 +384,11 @@ GET  /healthz
 ## 7. 测试与自检
 
 ```bash
-# 单元/集成测试（28 个，含解析等价性、求解器、顺序/锁定/并发、重启恢复、HTTP）
+# 单元/集成测试（66 个，含解析等价性、求解器、顺序/锁定/并发、重启恢复、
+# 音效对时（标记解析、对齐、切分不变性、重录/回滚）、HTTP）
 python3 -m unittest discover -s tests -p "test_*.py" -v
 
-# 先启动服务（8080），再跑 57 项黑盒场景自检
+# 先启动服务（8080），再跑黑盒场景自检
 python3 run.py &
 python3 scripts/selftest.py http://127.0.0.1:8080
 
@@ -294,7 +399,8 @@ python3 scripts/memory_check.py 100000
 `tests/test_core.py` 的解析等价性把同一剧本按整块、逐字节、
 固定 1..8 字节块、60 组随机切点喂入，与 `xml.etree.ElementTree` 整块解析结果逐句比对；
 `tests/test_http.py` 用真实 HTTP 覆盖逐字节 POST、chunked 上传、
-409/400 错误路径、会话隔离与长轮询。
+409/400 错误路径、会话隔离与长轮询。`tests/test_timing.py` 覆盖 `<mark>` 解析、
+音效对时算法、逐字节/随机切分的回传等价性、重录旧版可见性、失败回滚与 HTTP 路径。
 
 ---
 
@@ -340,11 +446,12 @@ curl -s -X POST $BASE/api/assign -H 'Content-Type: application/json' \
 ├── radio_play/
 │   ├── config.py           # 配置加载/归一化/开场可行性校验
 │   ├── assignment.py       # 二分图匹配 + 全可行配法确定性判定
-│   ├── parser.py            # 增量 UTF-8/XML 解析与剧本语法校验
-│   ├── store.py            # SQLite 磁盘队列（有界内存）
-│   ├── session.py          # 会话状态机、串行锁、领取/锁定/拒绝语义
+│   ├── parser.py            # 增量 UTF-8/XML 解析与剧本语法校验（含 <mark> 音效标记）
+│   ├── store.py            # SQLite 磁盘队列（有界内存）+ 音效对时/标记存储
+│   ├── timing.py           # Polly word 标记的增量 JSON Lines 解码与校验
+│   ├── session.py          # 会话状态机、串行锁、领取/锁定/拒绝语义、音效对时
 │   └── server.py           # stdlib HTTP 路由与请求体分块读取
-├── tests/                  # 28 个 unittest（核心 + HTTP）
+├── tests/                  # 66 个 unittest（核心 + HTTP + 音效对时）
 └── scripts/
     ├── selftest.py         # 57 项黑盒场景自检
     └── memory_check.py     # 10 万句内存增长压测

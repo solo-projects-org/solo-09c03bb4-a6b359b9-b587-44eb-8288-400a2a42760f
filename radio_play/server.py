@@ -17,6 +17,10 @@ short forms)::
     POST /api/revoke             {"role": "甲"}
     GET  /api/claim?wait=0       claim the earliest ready line (one)
     POST /api/claim              same (JSON body optional {"wait": n})
+    POST /api/timing             stream Polly word marks + line duration as
+                                 UTF-8 JSON Lines (?stream_id=&first_seq=)
+    GET  /api/timing             timing version summary
+    GET  /api/timing/lines/<seq> aligned sound-effect times for one line
     GET  /api/lines?status=...&after_seq=..&limit=..
     GET  /api/lines/<seq>
     POST /api/reset
@@ -39,8 +43,10 @@ from typing import Any, Callable, Optional
 if __package__ in (None, ""):  # pragma: no cover - direct `python radio_play/server.py`
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
     from radio_play.session import SessionError, SessionManager
+    from radio_play.timing import TimingError
 else:
     from .session import SessionError, SessionManager
+    from .timing import TimingError
 
 __all__ = ["RadioPlayHandler", "RadioServer", "main", "build_manager"]
 
@@ -53,6 +59,10 @@ CATALOG: list[dict[str, str]] = [
     {"method": "POST", "path": "/api/assign", "description": "导演指定音色 {role, voice}；无解则 409 且保持原状"},
     {"method": "POST", "path": "/api/revoke", "description": "撤销指定 {role}；已领稿角色锁定不可撤销"},
     {"method": "GET", "path": "/api/claim", "description": "领取最靠前的可领句，返回 seq/role/voice/text；无则 line=null"},
+    {"method": "POST", "path": "/api/timing", "description": "流式回传已领 seq 的合成时序（UTF-8 JSON Lines：word 标记 + 句长），收尾成功才整版替换；?stream_id=&first_seq=&format=json"},
+    {"method": "GET", "path": "/api/timing/lines/<seq>", "description": "按 seq 查已对齐的音效名与句内时间（含随本句及此前各句收尾后的全剧时间）"},
+    {"method": "GET", "path": "/api/timing", "description": "当前时序版本摘要：已对齐句数、全剧时长、是否完整"},
+    {"method": "POST", "path": "/api/timing/abort", "description": "放弃进行中的时序回传（?stream_id=），只撤销该次结果"},
     {"method": "GET", "path": "/api/lines", "description": "分页查看已闭合台词 ?status=all|pending|delivered"},
     {"method": "POST", "path": "/api/reset", "description": "清空默认会话（测试用）"},
     {"method": "POST", "path": "/api/sessions", "description": "创建隔离会话，body 可选 {voices, roles}"},
@@ -183,6 +193,70 @@ class RadioPlayHandler(BaseHTTPRequestHandler):
             total += len(piece)
             remaining -= len(piece)
         return total
+
+    def _post_timing(self, session: Any, query: dict[str, list[str]]) -> None:
+        """Stream JSON-Lines timing receipts into the session.
+
+        Two equivalent calling styles, both yielding identical results for
+        any splitting of the same bytes:
+
+        * **one-shot** — no ``stream_id``: this request body is the whole
+          receipt stream; it is flushed and committed before responding.
+        * **resumable** — ``stream_id`` present: the body extends that stream
+          across requests.  Send ``?final=1`` (or ``X-Timing-Final: 1``) on
+          the last request to finalise and commit; intermediate requests
+          return ``202``.  Splitting a payload into N requests is equivalent
+          to sending it in one ``final=1`` request.
+        """
+        stream_id_raw = (query.get("stream_id", [""])[0]
+                         or self.headers.get("X-Stream-Id") or "").strip()
+        first_seq_raw = (query.get("first_seq", [""])[0]
+                         or self.headers.get("X-First-Seq") or "1")
+        fmt = (query.get("format", [""])[0]
+               or self.headers.get("X-Timing-Format") or "json")
+        final_flag = (query.get("final", [""])[0].lower() in ("1", "true", "yes")
+                      or self.headers.get("X-Timing-Final", "").lower()
+                      in ("1", "true", "yes"))
+
+        resumable = bool(stream_id_raw)
+        stream_id = stream_id_raw or "default"
+        upload = session.find_upload(stream_id) if resumable else None
+        if upload is None:
+            try:
+                first_seq = int(first_seq_raw)
+            except ValueError as exc:
+                raise SessionError(
+                    "BAD_REQUEST", "first_seq 必须是整数", 400) from exc
+            upload = session.begin_timing(stream_id, first_seq, fmt)
+        try:
+            self._pump_body_to(lambda chunk: session.feed_timing(upload, chunk))
+            if not resumable or final_flag:
+                self._send_json(200, session.finish_timing(upload))
+            else:
+                self._send_json(202, {
+                    "ok": True, "receiving": True,
+                    "stream_id": stream_id,
+                    "next_seq": upload.next_seq,
+                    "lines": upload.lines_written,
+                })
+        except TimingError as exc:
+            reverted = session.abort_timing(upload)
+            if "rolled_back" not in exc.details:
+                exc.details = {**exc.details, "rolled_back": reverted}
+            raise
+        except SessionError:
+            reverted = session.abort_timing(upload)
+            raise TimingError(
+                "TIMING_TRUNCATED",
+                "时序回传的请求体在传输中被截断，已撤销本次结果",
+                details={"stream_id": stream_id, "rolled_back": reverted},
+            )
+        except (BrokenPipeError, ConnectionResetError):
+            session.abort_timing(upload)
+            raise
+        except Exception:
+            session.abort_timing(upload)
+            raise
 
     # -- routing ------------------------------------------------------------
 
@@ -361,6 +435,46 @@ class RadioPlayHandler(BaseHTTPRequestHandler):
                 self._send_json(200, session.claim(wait=wait))
                 return
 
+            # ---- synthesis timing ------------------------------------------------
+            if action == "/timing":
+                if method == "GET":
+                    self._send_json(200, {"ok": True, **session.timing_summary()})
+                    return
+                if method != "POST":
+                    raise SessionError("METHOD_NOT_ALLOWED",
+                                       "timing 支持 GET/POST", 405)
+                self._post_timing(session, query)
+                return
+
+            if action.startswith("/timing/lines/"):
+                if method != "GET":
+                    raise SessionError("METHOD_NOT_ALLOWED",
+                                       "timing/lines 仅支持 GET", 405)
+                seq_token = action[len("/timing/lines/"):].strip("/")
+                try:
+                    seq = int(seq_token)
+                except ValueError as exc:
+                    raise SessionError("BAD_REQUEST", "序号必须是整数", 400) from exc
+                self._send_json(200, {"ok": True, "timing": session.timing_for_seq(seq)})
+                return
+
+            if action == "/timing/abort":
+                if method != "POST":
+                    raise SessionError("METHOD_NOT_ALLOWED",
+                                       "timing/abort 仅支持 POST", 405)
+                self._read_json_body()  # drain optional body for keep-alive
+                stream_id = (query.get("stream_id", [""])[0]
+                             or self.headers.get("X-Stream-Id") or "default")
+                upload = session.find_upload(stream_id)
+                if upload is None:
+                    raise SessionError(
+                        "TIMING_NOT_ACTIVE",
+                        f"没有进行中的时序回传（stream_id={stream_id!r}）", 404)
+                session.abort_timing(upload)
+                self._send_json(200, {"ok": True, "aborted": True,
+                                      "stream_id": stream_id})
+                return
+
             # ---- lines observation ----------------------------------------------
             if action == "/lines":
                 if method != "GET":
@@ -404,9 +518,15 @@ class RadioPlayHandler(BaseHTTPRequestHandler):
             # keep-alive connection; close so framing can never desync.
             self.close_connection = True
             self._send_error_json(exc)
+        except TimingError as exc:
+            self.close_connection = True
+            self._send_json(exc.status, {"error": exc.to_dict()})
         except (BrokenPipeError, ConnectionResetError):
             self.close_connection = True
             return
+        except TimingError as exc:
+            self.close_connection = True
+            self._send_json(exc.status, {"error": exc.to_dict()})
         except Exception as exc:  # pragma: no cover - safety net
             sys.stderr.write(
                 f"[radio-api] unhandled error: {type(exc).__name__}: {exc}\n")

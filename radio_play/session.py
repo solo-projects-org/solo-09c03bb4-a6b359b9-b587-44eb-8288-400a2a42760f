@@ -17,7 +17,8 @@ from typing import Any, Optional
 from .assignment import determined_voices, effective_forced, feasible
 from .config import DEFAULT_SPOOL_DIR, load_config, normalize_config
 from .parser import PlayParseError, PlayStreamParser
-from .store import LineStore
+from .store import LineStore, align_marks
+from .timing import JsonLinesDecoder, TimingError
 
 __all__ = ["SessionError", "Session", "SessionManager"]
 
@@ -43,6 +44,188 @@ class SessionError(Exception):
 def _safe_filename(name: str) -> str:
     out = "".join(c if c.isalnum() or c in "._-" else "_" for c in name)
     return out[:80] or "session"
+
+
+class TimingUpload:
+    """One synthesis timing submission (one stream of word/duration records).
+
+    Word records are staged in SQLite one line at a time; as soon as a line's
+    duration receipt arrives the line's marks are aligned and written.
+
+    * A line with no timing yet (first recording) is published immediately,
+      so it is queryable the moment its duration arrives.  Every such write
+      records an undo entry (the old row, normally absent) so a later error
+      in the same stream can revert exactly those lines.
+    * A line that already has timing (a re-record) is written to the pending
+      table instead: readers keep seeing the old value until the whole stream
+      finishes successfully, at which point the pending lines replace their
+      current rows in one transaction.  An error drops the pending rows only.
+
+    Per-line runtime state is bounded by the current line; everything else
+    lives in fixed-size SQLite rows.  A stream may be fed across several HTTP
+    requests (a byte at a time): the upload object stays in the session and
+    keeps the decoder's partial JSON record between requests.
+    """
+
+    def __init__(self, session: "Session", upload_id: str, stream_id: str,
+                 first_seq: int, fmt: str, version: int) -> None:
+        self.session = session
+        self.upload_id = upload_id
+        self.stream_id = stream_id
+        self.first_seq = first_seq
+        self.fmt = fmt
+        self.version = version
+        self.next_seq = first_seq
+        self.batch: list[tuple[int, int, int, str, int]] = []
+        self.cur_seq: Optional[int] = None
+        self.cur_line: Optional[dict[str, Any]] = None
+        self.cur_publish: bool = False
+        # Counters only; the pending rows themselves live in SQLite.
+        self.lines_written = 0
+        self.decoder: Any = None
+
+    # -- decoder plumbing ---------------------------------------------------
+
+    def new_decoder(self) -> Any:
+        if self.fmt != "json":
+            raise TimingError(
+                "TIMING_BAD_FORMAT",
+                f"未知的回传格式 {self.fmt!r}；支持 json（UTF-8 JSON Lines）",
+            )
+        self.decoder = JsonLinesDecoder(self.word, self.duration_received)
+        return self.decoder
+
+    def ensure_decoder(self) -> Any:
+        if self.decoder is None:
+            self.new_decoder()
+        return self.decoder
+
+    # -- decoder callbacks (session condition lock is held) -----------------
+
+    def _check_seq(self, seq: Optional[int]) -> None:
+        if seq is not None and seq != self.next_seq:
+            raise TimingError(
+                "TIMING_BAD_SEQ",
+                f"记录声明 seq={seq}，但当前应按顺序回传 seq={self.next_seq}",
+                details={"expected": self.next_seq, "seq": seq},
+            )
+
+    def begin(self) -> None:
+        if self.cur_seq is not None:
+            raise TimingError(
+                "TIMING_INVALID",
+                "时序记录在上一句收尾（句长）之前就开始了新的一句",
+            )
+        total = self.session.store.line_count()
+        if self.next_seq > total:
+            raise TimingError(
+                "TIMING_UNKNOWN_SEQ",
+                f"回传的 seq={self.next_seq} 超出剧本句数 {total}",
+                details={"seq": self.next_seq},
+            )
+        line = self.session.store.get_line(self.next_seq)
+        if line is None:
+            raise TimingError(
+                "TIMING_UNKNOWN_SEQ",
+                f"回传的 seq={self.next_seq} 不是已闭合台词",
+                details={"seq": self.next_seq},
+            )
+        self.cur_seq = self.next_seq
+        self.cur_line = line
+        self.cur_publish = not self.session.store.has_timing(self.next_seq)
+        self.batch = []
+
+    def word(
+        self, start: int, end: int, value: str, time_ms: int,
+        seq: Optional[int] = None,
+    ) -> None:
+        self._check_seq(seq)
+        if self.cur_line is None:
+            self.begin()
+        assert self.cur_line is not None and self.cur_seq is not None
+        text: str = self.cur_line["text"]
+        text_bytes = text.encode("utf-8")
+        if end > len(text_bytes):
+            raise TimingError(
+                "TIMING_BAD_RANGE",
+                f"seq={self.cur_seq} 的词区间超出文本长度："
+                f"[{start},{end}) > {len(text_bytes)} 字节",
+                details={"seq": self.cur_seq, "text_bytes": len(text_bytes)},
+            )
+        try:
+            actual = text_bytes[start:end].decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise TimingError(
+                "TIMING_BAD_RANGE",
+                f"seq={self.cur_seq} 的词区间 [{start},{end}) "
+                "未对齐 UTF-8 字符边界",
+                details={"seq": self.cur_seq},
+            ) from exc
+        if actual != value:
+            raise TimingError(
+                "TIMING_RANGE_MISMATCH",
+                f"seq={self.cur_seq} 的词区间 [{start},{end}) 对应 {actual!r}，"
+                f"与回传 value={value!r} 不符",
+                details={"seq": self.cur_seq, "start": start, "end": end,
+                         "expected": actual, "value": value},
+            )
+        if self.batch and start < self.batch[-1][2]:
+            raise TimingError(
+                "TIMING_OUT_OF_ORDER",
+                f"seq={self.cur_seq} 的词须按原文顺序、互不重叠："
+                f"[{start},{end}) 与上一词 "
+                f"[{self.batch[-1][1]},{self.batch[-1][2]}) 重叠或倒序",
+                details={"seq": self.cur_seq},
+            )
+        self.batch.append((len(self.batch), start, end, value, time_ms))
+
+    def duration_received(
+        self, duration_ms: int, seq: Optional[int] = None
+    ) -> None:
+        self._check_seq(seq)
+        if self.cur_line is None:
+            # A duration with no preceding word marks is legal (silent line).
+            self.begin()
+        assert self.cur_seq is not None and self.cur_line is not None
+        seq_no = self.cur_seq
+        self.session.store.insert_staged_tokens(seq_no, self.batch)
+        self.session._write_line_timing_locked(
+            self, seq_no, self.cur_line, duration_ms)
+        self.session.store.clear_stage()
+        self.lines_written += 1
+        self.next_seq += 1
+        self.cur_seq = None
+        self.cur_line = None
+        self.batch = []
+
+    def _check_complete(self) -> None:
+        """Reject a stream that stops mid-line (a duration never arrived).
+
+        A stream may cover any consecutive run of seqs — it does not have to
+        reach the last line — because the synthesis side reports blocks of
+        claimed lines.  An open line at end of stream means the receipt was
+        cut before its duration (断尾).
+        """
+        if self.cur_seq is not None:
+            raise TimingError(
+                "TIMING_TRUNCATED",
+                f"seq={self.cur_seq} 的时序记录在句长之前断尾",
+                details={"seq": self.cur_seq},
+            )
+        if self.lines_written == 0:
+            raise TimingError(
+                "TIMING_EMPTY",
+                "时序回传没有产生任何完整的一行",
+                details={"stream_id": self.stream_id},
+            )
+
+    def rollback(self) -> int:
+        self.session.store.clear_stage()
+        reverted = self.session.store.rollback_upload(self.upload_id)
+        self.cur_seq = None
+        self.cur_line = None
+        self.batch = []
+        return reverted
 
 
 class Session:
@@ -72,6 +255,13 @@ class Session:
         self.store = LineStore(db_path)
         self.parser = PlayStreamParser(self)
 
+        # -- synthesis timing state ----------------------------------------
+        # Authoritative line order and the current (old or new) timing view
+        # live in SQLite; runtime counters and the per-upload staging batch
+        # are bounded by the line length, not by the number of sentences.
+        self._upload: Optional["TimingUpload"] = None
+        self._timing_version = 0
+
         self.status: str = "receiving"  # receiving | finished | error
         self.error: Optional[dict[str, Any]] = None
         self.seq_counter = 0
@@ -89,6 +279,10 @@ class Session:
         and forget roles whose lines were already delivered.
         """
         self.seq_counter = self.store.max_seq()
+        # A process crash can leave an unfinished timing upload's staging and
+        # undo rows behind.  It never committed, so drop them: readers keep
+        # whatever was last published to timing_current.
+        self.store.clear_upload_state()
         for role, counts in self.store.counts_by_role().items():
             self._register_role_locked(role)
         for role, voice in self.store.delivered_locks().items():
@@ -108,8 +302,10 @@ class Session:
         self.seq_counter += 1
         return self.seq_counter
 
-    def on_line_closed(self, seq: int, role: str, text: str) -> None:
-        self.store.insert_closed_line(seq, role, text)
+    def on_line_closed(
+        self, seq: int, role: str, text: str, marks: list[tuple[str, int]]
+    ) -> None:
+        self.store.insert_closed_line(seq, role, text, marks)
         self._cv.notify_all()
 
     # -- helpers ------------------------------------------------------------
@@ -391,7 +587,224 @@ class Session:
             "text": row["text"],
         }
 
-    # -- observation / maintenance -----------------------------------------
+    # -- synthesis timing ----------------------------------------------------
+
+    def begin_timing(
+        self, stream_id: str, first_seq: int, fmt: str = "json"
+    ) -> "TimingUpload":
+        """Open one timing submission.
+
+        Must be paired with :meth:`finish_timing` or :meth:`abort_timing`.
+        Records are applied through the returned upload while the decoder
+        runs, so a line becomes queryable as soon as its duration arrives.
+        """
+        stream_id = (stream_id or "default").strip() or "default"
+        fmt = (fmt or "json").strip().lower()
+        if fmt != "json":
+            raise TimingError(
+                "TIMING_BAD_FORMAT",
+                f"未知的回传格式 {fmt!r}；支持 json（UTF-8 JSON Lines）",
+            )
+        with self._cv:
+            total = self.store.line_count()
+            if total == 0:
+                raise TimingError(
+                    "TIMING_NO_LINES",
+                    "剧本还没有已闭合的台词，无法回传时序",
+                    status=409,
+                )
+            if first_seq < 1 or first_seq > total:
+                raise TimingError(
+                    "TIMING_BAD_SEQ",
+                    f"起始 seq={first_seq} 超出已闭合台词范围 1..{total}",
+                    details={"seq": first_seq, "line_total": total},
+                )
+            if self._upload is not None:
+                raise TimingError(
+                    "TIMING_BUSY",
+                    "同一会话已有一路时序回传在进行中；请先收尾或放弃它",
+                    status=409,
+                    details={"stream_id": self._upload.stream_id},
+                )
+            version = self.store.next_version()
+            self._timing_version += 1
+            upload_id = f"u{version}-{self._timing_version}-{stream_id}"
+            self.store.clear_stage()
+            upload = TimingUpload(
+                self, upload_id, stream_id, first_seq, fmt, version)
+            self._upload = upload
+            return upload
+
+    def find_upload(self, stream_id: str) -> Optional["TimingUpload"]:
+        with self._cv:
+            if self._upload is not None and self._upload.stream_id == stream_id:
+                return self._upload
+            return None
+
+    def feed_timing(self, upload: "TimingUpload", chunk: bytes) -> None:
+        with self._cv:
+            if upload is not self._upload:
+                raise TimingError(
+                    "TIMING_BUSY", "该时序回传已不再活动", status=409)
+            upload.ensure_decoder().feed(chunk)
+
+    def finish_timing(self, upload: "TimingUpload") -> dict[str, Any]:
+        with self._cv:
+            if upload is not self._upload:
+                raise TimingError(
+                    "TIMING_BUSY", "该时序回传已不再活动", status=409)
+            try:
+                upload.ensure_decoder().finish()
+                upload._check_complete()
+            except TimingError as exc:
+                reverted = self._close_timing_locked(upload)
+                exc.details = {**exc.details, "rolled_back": reverted}
+                raise
+            self.store.publish_pending(upload.upload_id)
+            self._upload = None
+            self._cv.notify_all()
+            return self.timing_summary_locked(upload, committed=True)
+
+    def abort_timing(self, upload: "TimingUpload") -> int:
+        """Abandon an in-flight upload; returns how many live rows reverted."""
+        with self._cv:
+            if upload is self._upload:
+                return self._close_timing_locked(upload)
+            return 0
+
+    def _close_timing_locked(self, upload: "TimingUpload") -> int:
+        reverted = upload.rollback()
+        self._upload = None
+        self._cv.notify_all()
+        return reverted
+
+    def record_timing(
+        self,
+        stream_id: str,
+        first_seq: int,
+        fmt: str,
+        chunks: Any,
+    ) -> dict[str, Any]:
+        """One-shot convenience wrapper around begin/feed/finish.
+
+        ``chunks`` is any iterable of byte slices containing the whole body;
+        production routes stream through an upload instead.
+        """
+        upload = self.begin_timing(stream_id, first_seq, fmt)
+        decoder = upload.new_decoder()
+        try:
+            for chunk in chunks:
+                decoder.feed(chunk)
+            decoder.finish()
+        except TimingError as exc:
+            reverted = self.abort_timing(upload)
+            if "rolled_back" not in exc.details:
+                exc.details = {**exc.details, "rolled_back": reverted}
+            raise
+        except Exception:
+            self.abort_timing(upload)
+            raise
+        # finish_timing calls decoder.finish() again; it is idempotent on an
+        # already-flushed decoder (empty buffer, records > 0).
+        return self.finish_timing(upload)
+
+    # -- timing writes (condition lock held) -------------------------------
+
+    def _write_line_timing_locked(
+        self, upload: "TimingUpload", seq: int, line: dict[str, Any],
+        duration_ms: int,
+    ) -> None:
+        words = self.store.staged_words(seq)
+        marks = line.get("marks") or []
+        aligned = align_marks(
+            line["text"],
+            [(m["name"], int(m["offset"])) for m in marks],
+            [(s, e, t) for s, e, _v, t in words],
+            duration_ms,
+        )
+        data = {
+            "seq": seq,
+            "duration_ms": duration_ms,
+            "marks": aligned,
+            "words": [{"start": s, "end": e, "value": v, "time": t}
+                      for s, e, v, t in words],
+            "stream_id": upload.stream_id,
+            "version": upload.version,
+        }
+        self.store.put_line_timing(
+            upload.upload_id, seq, data, duration_ms, upload.stream_id,
+            upload.version, pending=not upload.cur_publish,
+        )
+
+    # -- timing reads -------------------------------------------------------
+
+    def _line_timing_response(self, seq: int) -> dict[str, Any]:
+        final = self.store.timing_line(seq)
+        if final is None:
+            return {
+                "seq": seq,
+                "aligned": False,
+                "duration_ms": None,
+                "marks": [],
+                "timing_start": None,
+                "timing_end": None,
+            }
+        # 句内 time 已在 marks 中（相对本句开头）。全剧时间只在本句及此前
+        # 各句都已收尾（1..seq 全有句长）时才给出，否则为 null。
+        prefix = self.store.timed_prefix(seq)
+        body = {
+            "seq": seq,
+            "aligned": True,
+            "duration_ms": final["duration_ms"],
+            "marks": final.get("marks", []),
+            "timing_start": prefix,
+            "timing_end": None if prefix is None else prefix + int(final["duration_ms"]),
+            "stream_id": final.get("stream_id"),
+            "version": final.get("version"),
+        }
+        if prefix is None:
+            body["play_start"] = None
+            body["play_end"] = None
+        else:
+            body["play_start"] = prefix
+            body["play_end"] = prefix + int(final["duration_ms"])
+        return body
+
+    def timing_for_seq(self, seq: int) -> dict[str, Any]:
+        with self._cv:
+            if seq < 1 or seq > self.store.line_count():
+                raise SessionError(
+                    "LINE_NOT_FOUND", f"没有序号为 {seq} 的台词", 404)
+            return self._line_timing_response(seq)
+
+    def timing_summary_locked(
+        self, upload: Optional["TimingUpload"] = None, *, committed: bool = False
+    ) -> dict[str, Any]:
+        total = self.store.line_count()
+        complete, play_total = self.store.timing_complete()
+        body: dict[str, Any] = {
+            "ok": True,
+            "timing_lines": self.store.timing_line_count(),
+            "line_total": total,
+            "play_complete": complete,
+            "play_duration_ms": play_total,
+            "receiving": self._upload is not None,
+        }
+        if upload is not None:
+            body.update({
+                "stream_id": upload.stream_id,
+                "version": upload.version,
+                "committed": committed,
+                "lines": upload.lines_written,
+                "first_seq": upload.first_seq,
+                "last_seq": upload.next_seq - 1,
+                "format": upload.fmt,
+            })
+        return body
+
+    def timing_summary(self) -> dict[str, Any]:
+        with self._cv:
+            return self.timing_summary_locked()
 
     def snapshot(self) -> dict[str, Any]:
         with self._cv:
@@ -461,6 +874,9 @@ class Session:
 
     def reset(self) -> dict[str, Any]:
         with self._cv:
+            if self._upload is not None:
+                self._upload.rollback()
+                self._upload = None
             self.store.reset()
             for entry in self.roles.values():
                 entry["pin"] = None
